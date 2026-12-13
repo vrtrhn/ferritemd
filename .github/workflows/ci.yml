@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos-arm64-build-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pack UI & assemble ARM64 Mach-O binary
+        run: |
+          python3 scripts/pack_ui.py
+          make clean all
+          ls -lh ferritemd
+          stat -f 'Exact binary size: %z bytes' ferritemd
+          size -m ferritemd
+      - name: Run CLI & security checks
+        run: |
+          ./ferritemd --version
+          ./ferritemd --help
+          TDIR="$(mktemp -d)"
+          ! ./ferritemd "$TDIR" 2>/dev/null
+          ! ./ferritemd "$TDIR/missing/file.md" 2>/dev/null
+          python3 -c "open('$TDIR/big.md','wb').write(b'a'*16777220)"
+          ! ./ferritemd "$TDIR/big.md" 2>/dev/null
+          python3 -c "open('$TDIR/bad.md','wb').write(b'\xff\xfe\xfd')"
+          ! ./ferritemd "$TDIR/bad.md" 2>/dev/null
+          rm -rf "$TDIR"
+      - name: Verify embedded engine in Apple JavaScriptCore
+        run: |
+          JSC="/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+          python3 - <<'PY' > /tmp/jsc_ci.js
+          import pathlib, re, zlib
+          blob = pathlib.Path('src/ui_blob.inc').read_text()
+          html = zlib.decompress(bytes(int(h, 16) for h in re.findall(r'0x([0-9a-fA-F]{2})', blob))).decode('utf-8')
+          js = re.search(r'<script>(.*?)</script>', html, re.S).group(1)
+          print("new Function(" + repr(js) + ");")
+          print(js[:js.index('let fileLabel =')])
+          print(r'''
+          function assert(c, m) { if (!c) throw new Error(m); }
+          const out = renderMarkdown("---\ntitle: CI\n---\n\n> [!TIP]\n> Fast.\n\n<script>alert(1)<\/script> [x](javascript:alert(1)) $E=mc^2$ $100\n\n```mermaid\nflowchart LR\n  A[ARM64] --> B[SVG]\n```\n\n```arm64\nmov x0, #1\n```\n");
+          assert(!out.includes("<script>") && !out.includes('href="javascript:'), "xss");
+          assert(out.includes('class="ferrite-fm"') && out.includes('data-alert="TIP"'), "fm/alert");
+          assert(out.includes('<math ') && out.includes('$100'), "math/currency");
+          assert(out.includes('<svg ') && out.includes('<span class="hl-kw">mov</span>'), "svg/hl");
+          print("CI JSC checks passed");
+          })();
+          ''')
+          PY
+          "$JSC" /tmp/jsc_ci.js
+          rm -f /tmp/jsc_ci.js
